@@ -69,3 +69,37 @@ def test_cors_allow_origins_defaults_to_empty(
 ) -> None:
     monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
     assert _settings().cors_allow_origins == []
+
+
+@pytest.mark.parametrize("field", ["ntfy_base_url", "webhook_base_url"])
+def test_base_urls_drop_trailing_slash(field: str) -> None:
+    assert getattr(_settings(**{field: "https://host.test/"}), field) == (
+        "https://host.test"
+    )
+
+
+@pytest.mark.parametrize("field", ["ntfy_base_url", "webhook_base_url"])
+@pytest.mark.parametrize("value", ["host.test", "ftp://host.test", "https://"])
+def test_base_urls_reject_non_http_urls(field: str, value: str) -> None:
+    with pytest.raises(ValidationError, match="absolute http"):
+        _settings(**{field: value})
+
+
+def test_timezone_rejects_unknown_name() -> None:
+    with pytest.raises(ValidationError, match="IANA"):
+        _settings(timezone="Asia/Seol")
+
+
+def test_trigger_grace_minutes_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate(
+            {
+                "ntfy_base_url": "https://ntfy.test",
+                "ntfy_topic": "topic",
+                "ntfy_access_token": "token",
+                "webhook_base_url": "https://nudge.test",
+                "webhook_token": "webhook-token",
+                "admin_password": "admin-password",
+                "trigger_grace_minutes": 0,
+            }
+        )
