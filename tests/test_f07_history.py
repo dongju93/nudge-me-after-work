@@ -33,6 +33,16 @@ KST = ZoneInfo("Asia/Seoul")
 TODAY = date(2026, 7, 9)  # 집계 기준 "오늘"(고정)
 
 
+def _live_today() -> date:
+    """HTTP 라우터가 쓰는 실제 "오늘"(KST).
+
+    `/history`는 `datetime.now(settings.timezone)`으로 14일 윈도우를 잡으므로, 라우터를
+    거치는 테스트에서 고정 날짜(TODAY)로 세션을 만들면 날짜가 지나며 윈도우 밖으로 밀려
+    실패한다. 서비스 함수를 직접 부르는 테스트만 TODAY를 주입한다.
+    """
+    return datetime.now(KST).date()
+
+
 @pytest.fixture(name="engine")
 def engine_fixture():
     engine = create_engine(
@@ -419,7 +429,7 @@ async def test_history_respects_rule_id_query(engine, overrides):
     """rule_id를 주면 활성 여부와 무관하게 그 규칙을 보여준다."""
     inactive_id = _make_rule(engine, name="비활성규칙", is_active=False)
     _make_rule(engine, name="활성규칙", is_active=True)
-    _add_session(engine, inactive_id, on=TODAY, status=SessionStatus.COMPLETED)
+    _add_session(engine, inactive_id, on=_live_today(), status=SessionStatus.COMPLETED)
 
     async with _client() as ac:
         resp = await ac.get(f"/history?rule_id={inactive_id}")
@@ -457,7 +467,7 @@ async def test_force_close_transitions_and_records_event(
     """진행 중 세션을 완료/포기로 강제 종료하면 303 + 상태 전이 + AUTO_CLOSED 기록."""
     rule_id = _make_rule(engine)
     session_id = _add_session(
-        engine, rule_id, on=TODAY, status=SessionStatus.IN_PROGRESS
+        engine, rule_id, on=_live_today(), status=SessionStatus.IN_PROGRESS
     )
     # 예약된 스누즈 재알림이 종료로 해제되는지 확인하려고 미리 심어둔다.
     with DBSession(engine) as db:
@@ -502,7 +512,7 @@ async def test_force_close_ignores_already_ended_session(engine, overrides):
     session_id = _add_session(
         engine,
         rule_id,
-        on=TODAY,
+        on=_live_today(),
         status=SessionStatus.COMPLETED,
         ended_at=ended_at,
     )
@@ -522,7 +532,7 @@ async def test_force_close_rejects_invalid_resolution(engine, overrides):
     """무응답/진행중 등 화이트리스트 밖 상태 값은 400으로 거절한다(폼 변조 방어)."""
     rule_id = _make_rule(engine)
     session_id = _add_session(
-        engine, rule_id, on=TODAY, status=SessionStatus.IN_PROGRESS
+        engine, rule_id, on=_live_today(), status=SessionStatus.IN_PROGRESS
     )
 
     async with _client() as ac:
@@ -539,7 +549,7 @@ async def test_force_close_blocked_without_origin(engine, overrides):
     """Origin 없는 강제 종료 POST는 CSRF 게이트에서 403(상태 불변)."""
     rule_id = _make_rule(engine)
     session_id = _add_session(
-        engine, rule_id, on=TODAY, status=SessionStatus.IN_PROGRESS
+        engine, rule_id, on=_live_today(), status=SessionStatus.IN_PROGRESS
     )
 
     async with _client() as ac:
@@ -556,11 +566,13 @@ async def test_history_renders_force_close_buttons_only_for_in_progress(
 ):
     """진행 중 세션 행에만 강제 종료 폼이 렌더된다(종료 세션엔 없음)."""
     rule_id = _make_rule(engine)
-    ongoing = _add_session(engine, rule_id, on=TODAY, status=SessionStatus.IN_PROGRESS)
+    ongoing = _add_session(
+        engine, rule_id, on=_live_today(), status=SessionStatus.IN_PROGRESS
+    )
     _add_session(
         engine,
         rule_id,
-        on=TODAY - timedelta(days=1),
+        on=_live_today() - timedelta(days=1),
         status=SessionStatus.COMPLETED,
         ended_at=datetime(2026, 7, 8, 11, 0, tzinfo=UTC),
     )
