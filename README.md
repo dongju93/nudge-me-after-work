@@ -64,6 +64,21 @@
 - `NudgeSession`: 특정 날짜에 실행된 규칙의 진행 상태
 - `SessionEvent`: 알림 발행, 버튼 클릭, 자동 종료 같은 세션 이벤트
 
+## 개발
+
+Python 버전은 `.python-version`(3.14)을 따릅니다. 의존성은 `uv.lock`으로 고정돼 있습니다.
+
+```bash
+uv sync                                  # 의존성 + dev 그룹(pytest-asyncio, djlint) 설치
+uv run fastapi dev app/main.py           # 개발 서버(.env 필요)
+uv run pytest -q                         # 테스트(.env 없이 동작, 실제 ntfy 호출 없음)
+uv run djlint app/templates --lint       # 템플릿 린트
+```
+
+테스트는 `tests/conftest.py`가 테스트 전용 설정을 환경 변수로 채우므로 로컬 `.env`의 실제
+토큰이나 DB를 건드리지 않습니다. PR과 `main` 푸시마다 GitHub Actions가 테스트와 템플릿
+린트를 실행합니다.
+
 ## 배포 (Docker)
 
 배포용 이미지는 Docker Hub의
