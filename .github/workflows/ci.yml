@@ -34,3 +34,6 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -q
+
+      - name: Lint templates
+        run: uv run djlint app/templates --lint
