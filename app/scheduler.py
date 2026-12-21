@@ -20,7 +20,10 @@ MemoryJobStore만 붙이므로 스케줄러 잡 자체는 휘발돼도 무방하
 """
 
 import logging
+import threading
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -51,6 +54,37 @@ _WEEKDAY_TOKENS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _TICK_JOB_ID = "nudge_tick"
 
 
+class TickHeartbeat:
+    """마지막으로 **성공한** tick의 시각을 기억해 스케줄러가 멈췄는지 판정한다.
+
+    잡이 예외로 계속 실패하거나 이벤트 루프가 막혀 tick이 돌지 않아도 HTTP는 200을
+    줄 수 있다. 그러면 알림만 조용히 끊긴다. `/health`가 이 값으로 그 상태를 드러낸다.
+    기준점은 스케줄러 시작 시각이라, 첫 tick 전에는 시작 후 경과 시간으로 판정한다.
+    """
+
+    def __init__(self, clock: Callable[[], float] = monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last: float | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            self._last = self._clock()
+
+    def beat(self) -> None:
+        self.start()
+
+    def seconds_since_last_ok(self) -> float | None:
+        """시작 전이면 None, 아니면 시작 또는 마지막 성공 tick 이후 경과 초."""
+        with self._lock:
+            if self._last is None:
+                return None
+            return self._clock() - self._last
+
+
+heartbeat = TickHeartbeat()
+
+
 def create_scheduler(*, notifier: Notifier, settings: Settings) -> AsyncIOScheduler:
     """매분 정각(0초)에 tick을 도는 AsyncIOScheduler를 만든다 (lifespan에서 start/shutdown).
 
@@ -77,6 +111,7 @@ def create_scheduler(*, notifier: Notifier, settings: Settings) -> AsyncIOSchedu
         except Exception:
             logger.exception("스케줄러 tick 예외 종료")
             raise
+        heartbeat.beat()
 
     scheduler.add_job(
         _tick_job,
@@ -87,6 +122,7 @@ def create_scheduler(*, notifier: Notifier, settings: Settings) -> AsyncIOSchedu
         misfire_grace_time=30,
         id=_TICK_JOB_ID,
     )
+    heartbeat.start()
     logger.info(
         "스케줄러 작업 등록 완료 — job_id=%s trigger=cron(second=0) timezone=%s "
         "coalesce=true max_instances=1 misfire_grace_seconds=30",

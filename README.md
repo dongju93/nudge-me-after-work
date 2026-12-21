@@ -219,8 +219,10 @@ docker run --rm -v nudge-data:/data -v "$PWD":/backup alpine \
 
 ### 5. 헬스체크 · TLS
 
-- 앱 컨테이너 HEALTHCHECK는 인증·DB 없이 프로세스 응답만 확인하는 `GET /health`, nginx
-  컨테이너는 앱과 분리된 `GET /healthz`를 씁니다.
+- 앱 컨테이너 HEALTHCHECK는 인증·DB 없이 확인하는 `GET /health`, nginx 컨테이너는 앱과
+  분리된 `GET /healthz`를 씁니다. `/health`는 스케줄러가 실행 중이고 최근 3분 안에 tick이
+  성공했을 때만 200이고, 아니면 503(`scheduler_stopped`/`scheduler_stale`)이라 웹은 살아
+  있는데 알림만 끊긴 상태도 `docker compose ps`에서 unhealthy로 드러납니다.
 - 외부 공개 지점은 nginx 호스트 포트 `18443`(https)이며, `18080`(http)은 https로 승격만
   합니다(앱 `8000`은 호스트에 노출하지 않음). nginx가 DuckDNS 도메인 인증서로 TLS를 직접
   종단하므로 앞단 프록시가 필요 없습니다. HTTP Basic 자격증명은 base64 인코딩일 뿐 암호화가

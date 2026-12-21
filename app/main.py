@@ -15,8 +15,9 @@ from contextlib import asynccontextmanager
 
 import httpx2
 import logfire
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import require_admin
@@ -26,7 +27,7 @@ from app.db import init_db
 from app.diagnostics import install_shutdown_probe, shutdown_cause_line, snapshot_line
 from app.notifier import Notifier
 from app.routers import history, rules, webhooks
-from app.scheduler import create_scheduler
+from app.scheduler import create_scheduler, heartbeat
 from app.templating import BASE_DIR
 
 logger = logging.getLogger(__name__)
@@ -170,8 +171,24 @@ app.include_router(
 app.include_router(webhooks.router)
 
 
-# 컨테이너 HEALTHCHECK용 경량 liveness 엔드포인트. 인증/DB 접근 없이 프로세스가
-# 요청을 받을 수 있는지만 확인한다(준비 상태 판정을 /docs 활성화 여부에 묶지 않기 위함).
+# 마지막 성공 tick이 이보다 오래되면 스케줄러가 멈춘 것으로 본다. tick은 매분이고
+# 발행 재시도가 최대 약 7초이므로, 몇 번 밀려도 오탐하지 않을 만큼 넉넉하게 둔다.
+_TICK_STALE_SECONDS = 180
+
+
+# 컨테이너 HEALTHCHECK용 liveness 엔드포인트. 인증/DB 접근 없이 프로세스가 요청을 받는지와
+# 함께 스케줄러가 살아 있는지(실행 중 + 최근에 tick 성공)를 본다 — 웹은 응답하는데
+# tick만 멈추면 알림이 조용히 끊기기 때문이다. 문제가 있으면 503을 돌려 HEALTHCHECK가
+# 컨테이너를 unhealthy로 표시하게 한다.
 @app.get("/health", include_in_schema=False)
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(request: Request) -> JSONResponse:
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None or not scheduler.running:
+        return JSONResponse({"status": "scheduler_stopped"}, status_code=503)
+    age = heartbeat.seconds_since_last_ok()
+    if age is None or age > _TICK_STALE_SECONDS:
+        return JSONResponse(
+            {"status": "scheduler_stale", "seconds_since_last_tick": age},
+            status_code=503,
+        )
+    return JSONResponse({"status": "ok", "seconds_since_last_tick": round(age)})
