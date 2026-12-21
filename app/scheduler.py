@@ -225,6 +225,18 @@ async def _open_session_and_notify(
         )
     ).first()
     if existing_session is not None:
+        if _first_send_pending(db, existing_session):
+            # 이전 tick의 최초 발행이 재시도까지 모두 실패해 SENT 없이 남은 세션이다.
+            # 그대로 두면 이 세션은 알림 한 번 없이 컷오프에 무응답으로 닫힌다. 아직
+            # grace window 안이므로(호출부가 보장) 최초 알림을 다시 시도한다.
+            assert existing_session.id is not None
+            logger.info(
+                "최초 알림 재시도 — rule_id=%d session_id=%d reason=no_sent_event",
+                rule.id,
+                existing_session.id,
+            )
+            await _send_first_notification(db, notifier, rule, existing_session.id)
+            return
         logger.info(
             "최초 알림 건너뜀 — rule_id=%d date=%s scheduled_start_time=%s "
             "reason=session_exists session_id=%s status=%s",
@@ -271,19 +283,46 @@ async def _open_session_and_notify(
     )
 
     # 커밋으로 트랜잭션을 닫은 뒤 발행한다 — 느린 네트워크 await 동안 쓰기 락을 쥐지 않게.
-    if await _publish(notifier, rule=rule, session_id=session.id, message=rule.message):
-        db.add(SessionEvent(session_id=session.id, event_type=EventType.SENT))
+    await _send_first_notification(db, notifier, rule, session.id)
+
+
+def _first_send_pending(db: DBSession, session: NudgeSession) -> bool:
+    """최초 알림이 아직 한 번도 전달되지 않은 진행 중 세션인지.
+
+    SENT 이벤트가 하나도 없고, 응답(스누즈 예약)도 없는 진행 중 세션만 해당한다.
+    """
+    if (
+        session.status != SessionStatus.IN_PROGRESS
+        or session.next_notify_at is not None
+    ):
+        return False
+    sent = db.exec(
+        select(col(SessionEvent.id)).where(
+            col(SessionEvent.session_id) == session.id,
+            col(SessionEvent.event_type) == EventType.SENT,
+        )
+    ).first()
+    return sent is None
+
+
+async def _send_first_notification(
+    db: DBSession, notifier: Notifier, rule: Rule, session_id: int
+) -> None:
+    """규칙 기본 메시지로 최초 알림을 발행하고, 성공하면 SENT를 기록한다."""
+    if await _publish(notifier, rule=rule, session_id=session_id, message=rule.message):
+        db.add(SessionEvent(session_id=session_id, event_type=EventType.SENT))
         db.commit()
         logger.info(
             "최초 알림 SENT 기록 완료 — rule_id=%d session_id=%d",
             rule.id,
-            session.id,
+            session_id,
         )
     else:
         logger.warning(
-            "최초 알림 SENT 미기록 — rule_id=%d session_id=%d reason=publish_failed",
+            "최초 알림 SENT 미기록 — rule_id=%d session_id=%d reason=publish_failed "
+            "retry=next_tick_within_grace",
             rule.id,
-            session.id,
+            session_id,
         )
 
 
