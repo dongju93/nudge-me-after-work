@@ -417,6 +417,44 @@ async def test_resend_failure_retains_schedule(engine):
     assert sent == []  # 실패이므로 SENT 없음
 
 
+async def test_resend_skipped_at_cutoff_and_session_closed(engine):
+    """재알림 예약이 컷오프 시각에 도래해도 보내지 않고 무응답으로 닫는다(PRD §3.6)."""
+    rule_id = _make_rule(engine, cutoff_time=time(23, 0))
+    now = datetime(2026, 7, 9, 23, 0, tzinfo=KST)  # 컷오프 정각
+    session_id = _make_session(
+        engine,
+        rule_id,
+        on=now.date(),
+        next_notify_at=_naive_utc(now),
+        next_message="다시 알림: 운동!",
+    )
+    notifier = FakeNotifier()
+
+    await tick(notifier=notifier, settings=_settings(), engine=engine, now=now)
+
+    assert notifier.calls == []
+    with DBSession(engine) as db:
+        session = db.get(NudgeSession, session_id)
+        assert session is not None
+        assert session.status == SessionStatus.NO_RESPONSE
+        assert session.next_notify_at is None
+    assert [e.event_type for e in _events(engine, session_id)] == [
+        EventType.AUTO_CLOSED
+    ]
+
+
+async def test_no_first_notification_when_grace_passes_cutoff(engine):
+    """grace window 안이라도 컷오프가 지났으면 세션을 열지도, 알림을 보내지도 않는다."""
+    _make_rule(engine, start_time=time(20, 0), cutoff_time=time(20, 5))
+    now = datetime(2026, 7, 9, 20, 6, tzinfo=KST)  # grace(10분) 안, 컷오프 1분 경과
+    notifier = FakeNotifier()
+
+    await tick(notifier=notifier, settings=_settings(), engine=engine, now=now)
+
+    assert notifier.calls == []
+    assert _sessions(engine) == []
+
+
 # --- (c) 컷오프 자동 종료 ----------------------------------------------------
 
 

@@ -175,6 +175,17 @@ async def _trigger_first_notifications(
                     (start_dt + grace).isoformat(),
                 )
                 continue
+            # grace window가 컷오프를 넘을 수 있다(예: 20:00 시작, 20:05 컷오프). 컷오프
+            # 이후에 세션을 열면 알림을 보낸 직후 (c)가 무응답으로 닫으므로 열지 않는다.
+            cutoff_dt = _cutoff_at(today, rule, now)
+            if now >= cutoff_dt:
+                logger.info(
+                    "최초 알림 건너뜀 — rule_id=%s reason=past_cutoff now=%s cutoff=%s",
+                    rule.id,
+                    now.isoformat(),
+                    cutoff_dt.isoformat(),
+                )
+                continue
             logger.info(
                 "최초 알림 조건 충족 — rule_id=%s now=%s window_start=%s window_end=%s",
                 rule.id,
@@ -314,6 +325,19 @@ async def _resend_due_snoozes(
                     session.status.value,
                 )
                 continue
+            # 컷오프 이후 재알림은 보내지 않는다(PRD §3.6). 예약이 컷오프와 같은 분이거나
+            # 그 뒤로 잡혔다면, 여기서 보내면 같은 tick의 (c)가 곧바로 무응답으로 닫는다.
+            # 예약은 그대로 두고 (c)의 종료 경로가 비우게 한다.
+            cutoff_dt = _cutoff_at(session.date, session.rule, now)
+            if now >= cutoff_dt:
+                logger.info(
+                    "스누즈 재발송 건너뜀 — session_id=%s reason=past_cutoff "
+                    "now=%s cutoff=%s",
+                    session.id,
+                    now.isoformat(),
+                    cutoff_dt.isoformat(),
+                )
+                continue
             assert session.id is not None  # 조회된 영속 세션 → PK 존재(타입 내로잉)
             rule_id = session.rule_id
             session_id = session.id
@@ -372,9 +396,7 @@ def _close_past_cutoff(engine: Engine, now: datetime) -> None:
         closed_any = False
         closed_count = 0
         for session in in_progress:
-            cutoff_dt = datetime.combine(
-                session.date, session.rule.cutoff_time, tzinfo=now.tzinfo
-            )
+            cutoff_dt = _cutoff_at(session.date, session.rule, now)
             if now < cutoff_dt:
                 logger.info(
                     "컷오프 종료 건너뜀 — session_id=%s rule_id=%d now=%s cutoff=%s",
@@ -401,6 +423,14 @@ def _close_past_cutoff(engine: Engine, now: datetime) -> None:
         if closed_any:
             db.commit()
         logger.info("컷오프 검사 완료 — closed_count=%d", closed_count)
+
+
+def _cutoff_at(on: date, rule: Rule, now: datetime) -> datetime:
+    """`on` 날짜의 규칙 컷오프를 `now`와 같은 tz의 aware datetime으로 만든다.
+
+    최초 알림(a)·재발송(b)·자동 종료(c)가 같은 컷오프 판정을 쓰도록 한곳에 둔다.
+    """
+    return datetime.combine(on, rule.cutoff_time, tzinfo=now.tzinfo)
 
 
 async def _publish(
