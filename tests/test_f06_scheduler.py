@@ -562,6 +562,40 @@ async def test_resend_keeps_snooze_set_during_publish(engine):
     assert len(sent) == 1  # 보낸 재알림은 기록한다
 
 
+async def test_resend_paused_while_rule_inactive(engine):
+    """비활성화한 규칙의 진행 중 세션에는 재알림을 보내지 않고, 다시 켜면 이어 보낸다."""
+    now = datetime(2026, 7, 9, 22, 0, tzinfo=KST)
+    rule_id = _make_rule(engine, is_active=False)
+    due = _naive_utc(now) - timedelta(seconds=30)
+    session_id = _make_session(
+        engine, rule_id, on=now.date(), next_notify_at=due, next_message="다시"
+    )
+    notifier = FakeNotifier()
+
+    await tick(notifier=notifier, settings=_settings(), engine=engine, now=now)
+
+    assert notifier.calls == []
+    with DBSession(engine) as db:
+        session = db.get(NudgeSession, session_id)
+        assert session is not None
+        assert session.status == SessionStatus.IN_PROGRESS
+        assert session.next_notify_at == due  # 예약은 남겨 둔다
+        rule = db.get(Rule, rule_id)
+        assert rule is not None
+        rule.is_active = True
+        db.add(rule)
+        db.commit()
+
+    await tick(
+        notifier=notifier,
+        settings=_settings(),
+        engine=engine,
+        now=now + timedelta(minutes=1),
+    )
+
+    assert [c["message"] for c in notifier.calls] == ["다시"]
+
+
 # --- (c) 컷오프 자동 종료 ----------------------------------------------------
 
 
