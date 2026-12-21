@@ -135,7 +135,12 @@ cp .env.example .env
 # NTFY_ACCESS_TOKEN, ADMIN_PASSWORD 채우기
 # WEBHOOK_TOKEN 은 임의 문자열로: openssl rand -hex 16
 # WEBHOOK_BASE_URL 은 ntfy 버튼이 외부에서 접근할 이 앱의 공개 URL
+# CORS_ALLOW_ORIGINS 는 ntfy 웹 앱에서 버튼을 누를 때만 필요: 웹 앱의 origin(쉼표로 여러 개)
 ```
+
+ntfy 모바일 앱의 버튼은 브라우저를 거치지 않아 CORS와 무관합니다. ntfy 웹 앱에서도 버튼을
+누른다면 `CORS_ALLOW_ORIGINS`에 웹 앱의 origin(예: `https://ntfy.example.com`, 경로 없이)을
+넣어야 브라우저가 webhook 호출을 허용합니다. 비워두면 CORS 헤더를 붙이지 않습니다.
 
 `DATABASE_URL`은 `.env`에 넣지 않습니다. Docker는 이미지 기본값 `sqlite:////data/nudge.db`
 (볼륨 절대경로), 로컬 개발은 코드 기본값 `./data/nudge.db`를 각자 적용합니다. compose의

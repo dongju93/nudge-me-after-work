@@ -129,13 +129,17 @@ def _configure_observability(app: FastAPI) -> None:
 app = FastAPI(title="저녁 넛지 관리자", lifespan=lifespan)
 _configure_observability(app)
 
-# ntfy 웹 UI는 /nudge 경로에서 열리지만, CORS는 scheme/host/port origin 단위로 검사한다.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["https://cloud-vault-go.duckdns.org:58252"],
-    allow_methods=["POST"],
-    allow_headers=["*"],
-)
+# ntfy 웹 앱에서 누른 버튼은 브라우저가 webhook을 교차 출처로 호출하므로 CORS가 필요하다.
+# CORS는 scheme/host/port origin 단위로 검사하므로(경로 무관) 설정의 origin 목록만 허용하고,
+# 목록이 비면 미들웨어를 붙이지 않는다(모바일 ntfy 앱만 쓰는 배포).
+_cors_allow_origins = get_settings().cors_allow_origins
+if _cors_allow_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_allow_origins,
+        allow_methods=["POST"],
+        allow_headers=["*"],
+    )
 
 # 정적 파일(style.css 등)을 /static 경로로 서빙.
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")

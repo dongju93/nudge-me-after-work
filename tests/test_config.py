@@ -43,3 +43,29 @@ def test_database_url_accepts_python_sqlite_driver(database_url: str) -> None:
 def test_database_url_rejects_non_sqlite_driver(database_url: str) -> None:
     with pytest.raises(ValidationError, match="DATABASE_URL must"):
         _settings(database_url=database_url)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", []),
+        ("https://ntfy.example.com", ["https://ntfy.example.com"]),
+        (
+            " https://ntfy.example.com/ , http://localhost:8080,",
+            ["https://ntfy.example.com", "http://localhost:8080"],
+        ),
+    ],
+)
+def test_cors_allow_origins_parses_comma_separated_env(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: list[str]
+) -> None:
+    """`.env`/환경 변수의 쉼표 구분 문자열을 끝 슬래시 없는 origin 목록으로 나눈다."""
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", raw)
+    assert _settings().cors_allow_origins == expected
+
+
+def test_cors_allow_origins_defaults_to_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    assert _settings().cors_allow_origins == []
