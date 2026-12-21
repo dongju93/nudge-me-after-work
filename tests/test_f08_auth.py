@@ -229,3 +229,11 @@ async def test_safe_get_is_exempt_from_origin_check(overrides):
     async with _client(auth=("admin", ADMIN_PASSWORD)) as ac:
         resp = await ac.get("/")  # Origin 헤더 없음
     assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+async def test_api_docs_are_not_exposed(overrides, path):
+    """자동 문서는 인증 없이 열리면 안 되므로 아예 노출하지 않는다."""
+    async with _client() as ac:
+        resp = await ac.get(path)
+    assert resp.status_code == 404
