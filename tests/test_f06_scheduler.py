@@ -523,6 +523,45 @@ async def test_no_first_notification_when_grace_passes_cutoff(engine):
     assert _sessions(engine) == []
 
 
+async def test_resend_keeps_snooze_set_during_publish(engine):
+    """발행 중 webhook이 새로 건 스누즈 예약은 재발송 완료 처리가 지우지 않는다."""
+    now = datetime(2026, 7, 9, 22, 0, tzinfo=KST)
+    rule_id = _make_rule(engine)
+    session_id = _make_session(
+        engine,
+        rule_id,
+        on=now.date(),
+        next_notify_at=_naive_utc(now) - timedelta(seconds=30),
+        next_message="다시 알림: 운동!",
+    )
+    new_schedule = _naive_utc(now) + timedelta(minutes=5)
+
+    class SnoozeDuringPublish(FakeNotifier):
+        """발행 도중 사용자가 직전 알림의 "나중에"를 누른 상황을 흉내낸다."""
+
+        async def publish(self, *, rule: Rule, session_id: int, message: str) -> None:
+            await super().publish(rule=rule, session_id=session_id, message=message)
+            with DBSession(engine) as other:
+                session = other.get(NudgeSession, session_id)
+                assert session is not None
+                session.next_notify_at = new_schedule
+                session.next_message = "새 예약"
+                other.add(session)
+                other.commit()
+
+    await tick(
+        notifier=SnoozeDuringPublish(), settings=_settings(), engine=engine, now=now
+    )
+
+    with DBSession(engine) as db:
+        session = db.get(NudgeSession, session_id)
+        assert session is not None
+        assert session.next_notify_at == new_schedule
+        assert session.next_message == "새 예약"
+    sent = [e for e in _events(engine, session_id) if e.event_type == EventType.SENT]
+    assert len(sent) == 1  # 보낸 재알림은 기록한다
+
+
 # --- (c) 컷오프 자동 종료 ----------------------------------------------------
 
 
