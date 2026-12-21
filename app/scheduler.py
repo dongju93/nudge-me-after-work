@@ -380,6 +380,7 @@ async def _resend_due_snoozes(
             assert session.id is not None  # 조회된 영속 세션 → PK 존재(타입 내로잉)
             rule_id = session.rule_id
             session_id = session.id
+            scheduled_at = session.next_notify_at
             message = session.next_message or session.rule.message
             logger.info(
                 "스누즈 재발송 시작 — rule_id=%d session_id=%d scheduled_at=%s",
@@ -392,9 +393,28 @@ async def _resend_due_snoozes(
             if await _publish(
                 notifier, rule=session.rule, session_id=session_id, message=message
             ):
-                session.next_notify_at = None
-                session.next_message = None
-                db.add(session)
+                # 발행 await 동안 webhook이 같은 세션을 바꿨을 수 있다(예: 직전 알림의
+                # "나중에"로 새 예약, "하는중"으로 종료). 최신 행을 다시 읽어, 우리가
+                # 보낸 그 예약이 그대로일 때만 비운다 — 새 예약을 지우면 그 재알림이
+                # 영영 오지 않는다. 종료됐다면 webhook이 이미 예약을 비웠다.
+                db.refresh(session)
+                if (
+                    session.status == SessionStatus.IN_PROGRESS
+                    and session.next_notify_at == scheduled_at
+                ):
+                    session.next_notify_at = None
+                    session.next_message = None
+                    db.add(session)
+                else:
+                    logger.info(
+                        "스누즈 예약 유지 — session_id=%d reason=changed_during_publish "
+                        "status=%s next_notify_at=%s",
+                        session_id,
+                        session.status.value,
+                        session.next_notify_at.isoformat()
+                        if session.next_notify_at is not None
+                        else None,
+                    )
                 db.add(SessionEvent(session_id=session_id, event_type=EventType.SENT))
                 db.commit()
                 logger.info(
