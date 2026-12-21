@@ -366,6 +366,40 @@ def _persist_actions(db: DBSession, rule_id: int, actions: list[_ParsedAction]) 
         )
 
 
+def _sync_actions(db: DBSession, rule: Rule, actions: list[_ParsedAction]) -> None:
+    """규칙 수정 시 버튼을 sort_order 자리별로 **제자리 갱신**한다.
+
+    이미 발행된 ntfy 알림의 버튼 URL에는 `action_id`(RuleAction PK)가 박혀 있다. 삭제 후
+    재삽입하면 PK가 바뀌어, 진행 중 세션의 알림 버튼을 누를 때 webhook이 404를 돌려준다
+    (ntfy 앱에는 버튼 실패로 보인다). 그래서 같은 자리의 행은 PK를 유지한 채 값만 바꾸고,
+    모자라면 삽입, 남으면 삭제한다. 버튼을 누르면 수정된 정의가 적용된다.
+    """
+    assert rule.id is not None
+    existing = list(rule.actions)  # 관계가 sort_order 오름차순으로 정렬해 준다
+    for order, parsed in enumerate(actions):
+        if order < len(existing):
+            action = existing[order]
+            action.sort_order = order
+            action.label = parsed.label
+            action.action_type = parsed.action_type
+            action.snooze_minutes = parsed.snooze_minutes
+            action.snooze_message = parsed.snooze_message
+            db.add(action)
+        else:
+            db.add(
+                RuleAction(
+                    rule_id=rule.id,
+                    sort_order=order,
+                    label=parsed.label,
+                    action_type=parsed.action_type,
+                    snooze_minutes=parsed.snooze_minutes,
+                    snooze_message=parsed.snooze_message,
+                )
+            )
+    for stale in existing[len(actions) :]:
+        db.delete(stale)
+
+
 # --- 라우트 -----------------------------------------------------------------
 @router.get("/", response_class=HTMLResponse, name="index")
 async def index(
@@ -488,7 +522,7 @@ async def update_rule(
     form: Annotated[RuleForm, Form()],
     db: Annotated[DBSession, Depends(get_db_session)],
 ) -> HTMLResponse | RedirectResponse:
-    """규칙 수정. RuleAction은 delete-then-insert로 전체 교체(스펙 F-03 §4)."""
+    """규칙 수정. RuleAction은 PK를 유지한 채 자리별로 갱신한다(`_sync_actions`)."""
     rule = db.get(Rule, rule_id)
     if rule is None:
         logger.warning("규칙 수정 실패 — rule_id=%d reason=not_found", rule_id)
@@ -513,12 +547,7 @@ async def update_rule(
     rule.cutoff_time = parsed.cutoff_time
     rule.is_active = parsed.is_active
 
-    # 액션 전체 교체: 부분 diff보다 단순하고 영향 범위가 명확하다(진행 세션은
-    # session_id+action_id로 동작). 기존 3개 삭제 → flush → 새 3개 삽입.
-    for action in rule.actions:
-        db.delete(action)
-    db.flush()
-    _persist_actions(db, rule_id, parsed.actions)
+    _sync_actions(db, rule, parsed.actions)
     db.commit()
     logger.info(
         "규칙 수정 완료 — rule_id=%d is_active=%s weekdays=%s start_time=%s "
