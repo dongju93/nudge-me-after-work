@@ -314,7 +314,7 @@ async def test_start_time_change_runs_again_on_same_day(engine):
 
 
 async def test_publish_failure_keeps_session_without_sent(engine):
-    """발행 실패(재시도 소진) 시 세션은 남기되 SENT는 기록 안 함(다음 tick 계속)."""
+    """발행 실패(재시도 소진) 시 세션은 남기되 SENT는 기록 안 함(다음 tick이 재시도)."""
     _make_rule(engine)
     now = datetime(2026, 7, 9, 20, 0, tzinfo=KST)
     notifier = FakeNotifier(fail=True)
@@ -326,6 +326,74 @@ async def test_publish_failure_keeps_session_without_sent(engine):
     assert sessions[0].status == SessionStatus.IN_PROGRESS
     assert sessions[0].id is not None
     assert _events(engine, sessions[0].id) == []  # SENT 없음
+
+
+async def test_failed_first_notification_retried_within_grace(engine):
+    """최초 발행이 실패한 세션은 grace window 안의 다음 tick에서 다시 보낸다."""
+    _make_rule(engine)
+    settings = _settings()
+
+    await tick(
+        notifier=FakeNotifier(fail=True),
+        settings=settings,
+        engine=engine,
+        now=datetime(2026, 7, 9, 20, 0, tzinfo=KST),
+    )
+    notifier = FakeNotifier()
+    await tick(
+        notifier=notifier,
+        settings=settings,
+        engine=engine,
+        now=datetime(2026, 7, 9, 20, 1, tzinfo=KST),
+    )
+
+    sessions = _sessions(engine)
+    assert len(sessions) == 1  # 새 세션을 만들지 않고 기존 세션에 다시 보낸다
+    assert sessions[0].id is not None
+    assert [c["message"] for c in notifier.calls] == ["운동할 시간입니다"]
+    sent = [
+        e for e in _events(engine, sessions[0].id) if e.event_type == EventType.SENT
+    ]
+    assert len(sent) == 1
+
+
+async def test_sent_first_notification_not_retried(engine):
+    """최초 알림이 이미 전달된 세션은 grace window 안이어도 다시 보내지 않는다."""
+    _make_rule(engine)
+    settings = _settings()
+    notifier = FakeNotifier()
+
+    for minute in (0, 1, 2):
+        await tick(
+            notifier=notifier,
+            settings=settings,
+            engine=engine,
+            now=datetime(2026, 7, 9, 20, minute, tzinfo=KST),
+        )
+
+    assert len(notifier.calls) == 1
+
+
+async def test_failed_first_notification_not_retried_after_grace(engine):
+    """grace window가 지나면 최초 알림 재시도도 멈춘다(늦은 넛지는 보내지 않음)."""
+    _make_rule(engine)
+    settings = _settings()
+
+    await tick(
+        notifier=FakeNotifier(fail=True),
+        settings=settings,
+        engine=engine,
+        now=datetime(2026, 7, 9, 20, 0, tzinfo=KST),
+    )
+    notifier = FakeNotifier()
+    await tick(
+        notifier=notifier,
+        settings=settings,
+        engine=engine,
+        now=datetime(2026, 7, 9, 20, GRACE_MINUTES, tzinfo=KST),
+    )
+
+    assert notifier.calls == []
 
 
 # --- (b) 스누즈 재발송 -------------------------------------------------------
