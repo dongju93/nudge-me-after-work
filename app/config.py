@@ -5,9 +5,10 @@ pydantic-settings는 `fastapi[standard]`의 전이 의존성이므로 별도 설
 """
 
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -48,11 +49,36 @@ class Settings(BaseSettings):
     # 처리하므로, 부재해도 기동은 실패하지 않는다.
     logfire_token: str | None = None
 
+    # ntfy 웹 앱에서 버튼을 누를 때 브라우저가 webhook을 교차 출처로 호출한다. 그 웹 앱의
+    # origin(scheme://host[:port], 경로 없이)을 쉼표로 나열한다. 비우면 CORS를 열지
+    # 않는다 — iOS/Android ntfy 앱은 브라우저가 아니라 CORS와 무관하다.
+    # NoDecode: pydantic-settings가 list 필드를 JSON으로 파싱하지 않게 하고 아래
+    # validator가 쉼표 구분 문자열을 직접 나눈다(.env에 JSON을 쓰지 않아도 되게).
+    cors_allow_origins: Annotated[list[str], NoDecode] = []
+
     # 시각 판단 기준 시간대. 모든 요일/시각 비교는 이 값으로 계산한다.
     timezone: str = "Asia/Seoul"
 
     # 최초 알림 트리거 유예 창(분). start_time 이후 이 시간 안에만 최초 발송한다 (F-06).
     trigger_grace_minutes: int = 10
+
+    @field_validator("cors_allow_origins", mode="before")
+    @classmethod
+    def split_cors_allow_origins(cls, value: object) -> object:
+        """쉼표 구분 문자열을 origin 목록으로 나누고, 끝의 `/`와 빈 항목을 버린다.
+
+        브라우저가 보내는 `Origin`에는 경로와 끝 슬래시가 없으므로, 설정값에 슬래시가
+        붙어 있으면 일치하지 않아 조용히 CORS가 막힌다. 그 실수를 여기서 흡수한다.
+        """
+        if isinstance(value, str):
+            value = value.split(",")
+        if isinstance(value, list):
+            return [
+                origin.strip().rstrip("/")
+                for origin in value
+                if isinstance(origin, str) and origin.strip()
+            ]
+        return value
 
     @field_validator("database_url")
     @classmethod
