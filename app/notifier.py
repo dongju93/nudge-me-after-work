@@ -149,8 +149,9 @@ class Notifier:
 
         헤더 방식(`X-Actions` 등) 대신 JSON 본문을 쓰는 이유: 한글 메시지·라벨과 버튼
         URL을 헤더 인코딩 제약 없이 안전하게 실을 수 있다. 각 버튼 URL에는
-        `session_id` + `action_id`(RuleAction PK) + `token`을 담아, 클릭 수신(F-05)
-        시점에 라벨 문자열 매칭 없이 액션 정의를 바로 조회하고 토큰으로 임의 호출을 막는다.
+        `session_id` + `action_id`(RuleAction PK)를 담아 클릭 수신(F-05) 시점에 라벨 문자열
+        매칭 없이 액션 정의를 바로 조회하고, `Authorization: Bearer` 헤더의 토큰으로 임의
+        호출을 막는다.
         """
         settings = self._settings
         return {
@@ -165,9 +166,11 @@ class Notifier:
                         f"{settings.webhook_base_url}/webhooks/ntfy/actions"
                         f"?session_id={session_id}"
                         f"&action_id={action.id}"
-                        f"&token={settings.webhook_token}"
                     ),
                     "method": "POST",
+                    # 토큰은 URL이 아니라 헤더로 싣는다. 쿼리스트링은 nginx·uvicorn
+                    # access log와 Logfire 요청 span에 그대로 남지만 헤더는 남지 않는다.
+                    "headers": {"Authorization": f"Bearer {settings.webhook_token}"},
                     "clear": True,  # 클릭 시 ntfy 앱에서 해당 알림 자동 제거
                 }
                 # actions는 Relationship에서 sort_order 오름차순으로 이미 정렬됨(최대 3개).
