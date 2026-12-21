@@ -6,8 +6,10 @@ pydantic-settings는 `fastapi[standard]`의 전이 의존성이므로 별도 설
 
 from functools import lru_cache
 from typing import Annotated
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -60,7 +62,35 @@ class Settings(BaseSettings):
     timezone: str = "Asia/Seoul"
 
     # 최초 알림 트리거 유예 창(분). start_time 이후 이 시간 안에만 최초 발송한다 (F-06).
-    trigger_grace_minutes: int = 10
+    # 0 이하면 최초 알림이 영영 발송되지 않으므로 기동 시점에 거절한다.
+    trigger_grace_minutes: int = Field(default=10, ge=1)
+
+    @field_validator("ntfy_base_url", "webhook_base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        """http(s) 절대 URL만 받고 끝 슬래시를 떼어낸다.
+
+        끝 슬래시가 남으면 버튼 URL이 `https://host//webhooks/...`가 되어 라우트가
+        일치하지 않는다(404 → ntfy 앱에 버튼 실패). CSRF 검사의 호스트 앵커로도 쓰이므로
+        스킴과 호스트가 있어야 한다.
+        """
+        value = value.strip().rstrip("/")
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("must be an absolute http(s) URL, e.g. https://host")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        """IANA 시간대 이름만 받는다. 오타는 첫 tick이 아니라 기동에서 실패시킨다."""
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                "TIMEZONE must be an IANA time zone name, e.g. Asia/Seoul."
+            ) from exc
+        return value
 
     @field_validator("cors_allow_origins", mode="before")
     @classmethod
