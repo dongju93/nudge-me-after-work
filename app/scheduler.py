@@ -400,6 +400,16 @@ async def _resend_due_snoozes(
                     session.status.value,
                 )
                 continue
+            # 규칙을 비활성화하면 그 규칙의 재알림도 멈춘다 — 끈 규칙이 계속 알림을 보내면
+            # 안 된다. 세션과 예약은 그대로 둔다: 이미 받은 알림의 버튼은 계속 동작하고,
+            # 컷오프 전에 다시 켜면 밀린 재알림이 다음 tick에 나간다.
+            if not session.rule.is_active:
+                logger.info(
+                    "스누즈 재발송 건너뜀 — session_id=%s rule_id=%d reason=inactive",
+                    session.id,
+                    session.rule_id,
+                )
+                continue
             # 컷오프 이후 재알림은 보내지 않는다(PRD §3.6). 예약이 컷오프와 같은 분이거나
             # 그 뒤로 잡혔다면, 여기서 보내면 같은 tick의 (c)가 곧바로 무응답으로 닫는다.
             # 예약은 그대로 두고 (c)의 종료 경로가 비우게 한다.
