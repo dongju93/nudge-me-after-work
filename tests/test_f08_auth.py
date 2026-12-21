@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, create_engine
 
+from app.auth import LoginThrottle
 from app.config import Settings, get_settings
 from app.db import get_db_session
 from app.main import app
@@ -237,3 +238,42 @@ async def test_api_docs_are_not_exposed(overrides, path):
     async with _client() as ac:
         resp = await ac.get(path)
     assert resp.status_code == 404
+
+
+# --- 비밀번호 대입 방어 -----------------------------------------------------
+
+
+async def test_repeated_wrong_passwords_lock_out_even_the_right_one(overrides):
+    """같은 IP에서 10번 틀리면 맞는 비밀번호도 429로 막는다(맞는지 알려주지 않음)."""
+    async with _client(auth=("admin", "wrong")) as ac:
+        for _ in range(10):
+            assert (await ac.get("/")).status_code == 401
+    async with _client(auth=("admin", ADMIN_PASSWORD)) as ac:
+        resp = await ac.get("/")
+    assert resp.status_code == 429
+    assert int(resp.headers["Retry-After"]) > 0
+
+
+async def test_success_resets_failure_count(overrides):
+    """잠기기 전에 한 번 맞히면 실패 횟수가 초기화된다."""
+    async with _client(auth=("admin", "wrong")) as ac:
+        for _ in range(9):
+            await ac.get("/")
+    async with _client(auth=("admin", ADMIN_PASSWORD)) as ac:
+        assert (await ac.get("/")).status_code == 200
+    async with _client(auth=("admin", "wrong")) as ac:
+        for _ in range(9):
+            assert (await ac.get("/")).status_code == 401
+
+
+def test_lockout_expires_after_window():
+    """창(15분)이 지나면 다시 시도할 수 있다."""
+    now = [1000.0]
+    throttle = LoginThrottle(clock=lambda: now[0])
+    for _ in range(10):
+        throttle.record_failure("1.2.3.4")
+    assert throttle.retry_after("1.2.3.4") is not None
+    assert throttle.retry_after("5.6.7.8") is None  # 다른 IP는 영향 없음
+
+    now[0] += 15 * 60
+    assert throttle.retry_after("1.2.3.4") is None

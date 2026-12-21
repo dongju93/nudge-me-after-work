@@ -10,10 +10,15 @@
 실을 수 없으므로, 그쪽은 F-05의 `token` 쿼리 파라미터 검증만으로 인증한다.
 """
 
+import logging
 import secrets
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from app.config import Settings, get_settings
@@ -22,9 +27,71 @@ from app.config import Settings, get_settings
 # `WWW-Authenticate: Basic`을 던진다 → 브라우저가 기본 로그인 다이얼로그를 띄운다.
 # 따라서 require_admin 본문은 "비밀번호 불일치" 한 가지만 처리하면 된다.
 security = HTTPBasic()
+logger = logging.getLogger(__name__)
+
+# 비밀번호 대입 방어. 관리 화면은 인터넷에 공개되고 계정 잠금이 없으므로, 같은 IP에서
+# 창(_FAILURE_WINDOW_SECONDS) 안에 _MAX_FAILURES번 틀리면 창이 지날 때까지 429로 거절한다.
+# 단일 프로세스(uvicorn 워커 1개) 전제라 메모리 상태로 충분하다.
+# 재시작하면 초기화된다.
+_MAX_FAILURES = 10
+_FAILURE_WINDOW_SECONDS = 15 * 60
+# 메모리 상한: 추적 IP가 이 수를 넘으면 창이 지난 항목을 정리한다.
+_PRUNE_THRESHOLD = 1024
+
+
+class LoginThrottle:
+    """IP별 최근 인증 실패 시각을 기억해 대입 공격을 늦춘다.
+
+    `require_admin`은 동기 의존성이라 FastAPI가 스레드풀에서 실행하므로 락으로 보호한다.
+    시계는 주입 가능(`clock`)해 테스트에서 창 만료를 결정적으로 검증한다.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._failures: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key: str, now: float) -> deque[float]:
+        failures = self._failures.get(key)
+        if failures is None:
+            return deque()
+        while failures and now - failures[0] >= _FAILURE_WINDOW_SECONDS:
+            failures.popleft()
+        if not failures:
+            del self._failures[key]
+        return failures
+
+    def retry_after(self, key: str) -> int | None:
+        """잠겨 있으면 풀릴 때까지 남은 초, 아니면 None."""
+        with self._lock:
+            now = self._clock()
+            failures = self._recent(key, now)
+            if len(failures) < _MAX_FAILURES:
+                return None
+            return max(1, int(_FAILURE_WINDOW_SECONDS - (now - failures[0])) + 1)
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            now = self._clock()
+            if len(self._failures) >= _PRUNE_THRESHOLD:
+                for stale in list(self._failures):
+                    self._recent(stale, now)
+            self._failures.setdefault(key, deque()).append(now)
+
+    def reset(self, key: str | None = None) -> None:
+        """성공한 IP의 기록을 지운다. key가 없으면 전부 지운다(테스트용)."""
+        with self._lock:
+            if key is None:
+                self._failures.clear()
+            else:
+                self._failures.pop(key, None)
+
+
+login_throttle = LoginThrottle()
 
 
 def require_admin(
+    request: Request,
     credentials: Annotated[HTTPBasicCredentials, Depends(security)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
@@ -33,19 +100,40 @@ def require_admin(
     사용자명은 검사하지 않는다 — 단일 사용자 서비스라 식별할 계정이 없고, 비밀번호만
     비교하는 것이 스펙의 "비밀번호 수준" 인증이다(아무 사용자명이나 허용).
 
+    같은 IP에서 연달아 틀리면 `login_throttle`이 잠시 429로 막는다(대입 공격 지연).
+
     비밀번호는 상수 시간 비교로 대조한다. FastAPI `HTTPBasic`은 자격증명을 ASCII로만
     디코드하므로 실질적으로 ADMIN_PASSWORD는 ASCII만 지원한다. 그럼에도 양쪽을 UTF-8
     바이트로 인코딩해 비교하는 것은, 비-ASCII `ADMIN_PASSWORD`가 설정됐을 때
     `compare_digest`가 `str`에서 `TypeError`(→500)를 내는 대신 조용히 401로 떨어지게
     하기 위함이다. 불일치 시 401 + `WWW-Authenticate`로 재인증을 유도한다.
     """
+    # nginx가 X-Forwarded-For를 실제 원격 주소로 덮어쓰고 uvicorn이 그것을 client로
+    # 채택하므로(compose의 FORWARDED_ALLOW_IPS) 여기 host는 위조할 수 없는 접속 IP다.
+    client_ip = request.client.host if request.client else "unknown"
+    # 잠긴 동안에는 비밀번호를 비교하지 않는다 — 맞는지 틀린지 알려주면 대입이 계속된다.
+    retry_after = login_throttle.retry_after(client_ip)
+    if retry_after is not None:
+        logger.warning(
+            "관리자 인증 차단 — client=%s retry_after=%d", client_ip, retry_after
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="인증 실패가 너무 많습니다. 잠시 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     correct = secrets.compare_digest(
         credentials.password.encode("utf-8"),
         settings.admin_password.encode("utf-8"),
     )
-    if not correct:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="인증에 실패했습니다.",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+    if correct:
+        login_throttle.reset(client_ip)
+        return
+    login_throttle.record_failure(client_ip)
+    logger.warning("관리자 인증 실패 — client=%s", client_ip)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="인증에 실패했습니다.",
+        headers={"WWW-Authenticate": "Basic"},
+    )

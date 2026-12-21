@@ -23,3 +23,16 @@ _TEST_ENV = {
     "ADMIN_PASSWORD": "test-admin-password",
 }
 os.environ.update(_TEST_ENV)
+
+
+import pytest  # noqa: E402  -- 환경 변수를 먼저 채운 뒤 import한다
+
+
+@pytest.fixture(autouse=True)
+def _reset_login_throttle():
+    """관리자 인증 실패 기록은 프로세스 전역이라, 테스트 사이에 섞이지 않게 비운다."""
+    from app.auth import login_throttle
+
+    login_throttle.reset()
+    yield
+    login_throttle.reset()
