@@ -41,7 +41,7 @@ class Settings(BaseSettings):
 
     # ntfy 액션 버튼이 호출할 외부 접근 가능 URL과 검증 토큰 (F-05).
     webhook_base_url: str  # 예: https://nudge.example.com
-    webhook_token: str  # 버튼 URL의 ?token= 값과 상수 시간 비교
+    webhook_token: str  # 버튼 요청의 Bearer 토큰(구 알림은 ?token=)과 상수 시간 비교
 
     # 관리 화면 HTTP Basic 인증 비밀번호 (F-08).
     admin_password: str

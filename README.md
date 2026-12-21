@@ -35,7 +35,7 @@
 
 - 접근 보안
   - 관리 화면은 HTTP Basic 인증으로 보호하고, 상태를 바꾸는 요청은 Origin 검사로 교차 사이트 요청(CSRF)을 차단합니다.
-  - ntfy 버튼이 호출하는 webhook은 버튼 URL에 담긴 토큰을 상수 시간 비교로 검증합니다.
+  - ntfy 버튼이 호출하는 webhook은 버튼의 `Authorization: Bearer` 헤더에 담긴 토큰을 상수 시간 비교로 검증합니다. 토큰을 URL에 싣지 않으므로 nginx·uvicorn access log에 남지 않습니다.
 
 ## 사용 예제
 
