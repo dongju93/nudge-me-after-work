@@ -126,7 +126,15 @@ def _configure_observability(app: FastAPI) -> None:
     logging.getLogger().addHandler(logfire.LogfireLoggingHandler())
 
 
-app = FastAPI(title="저녁 넛지 관리자", lifespan=lifespan)
+# 자동 문서(/docs, /redoc, /openapi.json)는 끈다. 이 앱은 HTML 폼 관리 화면이라 문서를 쓸
+# 일이 없고, 그대로 두면 인증 없이 인터넷에 관리 라우트와 webhook 파라미터 목록을 노출한다.
+app = FastAPI(
+    title="저녁 넛지 관리자",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 _configure_observability(app)
 
 # ntfy 웹 앱에서 누른 버튼은 브라우저가 webhook을 교차 출처로 호출하므로 CORS가 필요하다.
