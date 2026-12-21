@@ -14,7 +14,7 @@ import logging
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Annotated
 
@@ -30,28 +30,31 @@ security = HTTPBasic()
 logger = logging.getLogger(__name__)
 
 # 비밀번호 대입 방어. 관리 화면은 인터넷에 공개되고 계정 잠금이 없으므로, 같은 IP에서
-# 창(_FAILURE_WINDOW_SECONDS) 안에 _MAX_FAILURES번 틀리면 창이 지날 때까지 429로 거절한다.
+# 창(15분) 안에 10번 틀리면 첫 실패로부터 창이 지날 때까지 429로 거절한다.
 # 단일 프로세스(uvicorn 워커 1개) 전제라 메모리 상태로 충분하다.
 # 재시작하면 초기화된다.
 _MAX_FAILURES = 10
 _FAILURE_WINDOW_SECONDS = 15 * 60
-# 메모리 상한: 추적 IP가 이 수를 넘으면 창이 지난 항목을 정리한다.
-_PRUNE_THRESHOLD = 1024
+# 추적 IP 수 상한. 넘으면 가장 오래 건드리지 않은 IP부터 O(1)로 버린다(LRU).
+_MAX_TRACKED_CLIENTS = 4096
 
 
 class LoginThrottle:
     """IP별 최근 인증 실패 시각을 기억해 대입 공격을 늦춘다.
 
-    `require_admin`은 동기 의존성이라 FastAPI가 스레드풀에서 실행하므로 락으로 보호한다.
+    `require_admin`은 동기 의존성이라 FastAPI가 스레드풀에서 동시에 실행한다. 잠금
+    확인 → 비밀번호 비교 → 실패 기록/초기화를 `attempt` 하나에서 락을 쥔 채 처리해,
+    같은 IP의 동시 요청이 9번째 실패 상태를 함께 통과해 한도를 넘기지 못하게 한다.
     시계는 주입 가능(`clock`)해 테스트에서 창 만료를 결정적으로 검증한다.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._failures: dict[str, deque[float]] = {}
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = threading.Lock()
 
     def _recent(self, key: str, now: float) -> deque[float]:
+        """창 안의 실패만 남긴 기록(락 안에서 호출). 비면 항목을 지운다."""
         failures = self._failures.get(key)
         if failures is None:
             return deque()
@@ -61,30 +64,33 @@ class LoginThrottle:
             del self._failures[key]
         return failures
 
-    def retry_after(self, key: str) -> int | None:
-        """잠겨 있으면 풀릴 때까지 남은 초, 아니면 None."""
+    def attempt(self, key: str, check: Callable[[], bool]) -> bool | int:
+        """잠겨 있으면 남은 초(int)를, 아니면 `check()` 결과(bool)를 돌려준다.
+
+        `check`는 락 안에서 실행되므로 빨라야 한다(상수 시간 비교 1회). 성공하면 기록을
+        지우고, 실패하면 시각을 남긴다.
+        """
         with self._lock:
             now = self._clock()
             failures = self._recent(key, now)
-            if len(failures) < _MAX_FAILURES:
-                return None
-            return max(1, int(_FAILURE_WINDOW_SECONDS - (now - failures[0])) + 1)
-
-    def record_failure(self, key: str) -> None:
-        with self._lock:
-            now = self._clock()
-            if len(self._failures) >= _PRUNE_THRESHOLD:
-                for stale in list(self._failures):
-                    self._recent(stale, now)
-            self._failures.setdefault(key, deque()).append(now)
-
-    def reset(self, key: str | None = None) -> None:
-        """성공한 IP의 기록을 지운다. key가 없으면 전부 지운다(테스트용)."""
-        with self._lock:
-            if key is None:
-                self._failures.clear()
-            else:
+            if len(failures) >= _MAX_FAILURES:
+                return max(1, int(_FAILURE_WINDOW_SECONDS - (now - failures[0])) + 1)
+            if check():
                 self._failures.pop(key, None)
+                return True
+            if key in self._failures:
+                self._failures.move_to_end(key)
+            else:
+                if len(self._failures) >= _MAX_TRACKED_CLIENTS:
+                    self._failures.popitem(last=False)
+                self._failures[key] = failures
+            failures.append(now)
+            return False
+
+    def reset(self) -> None:
+        """모든 기록을 지운다(테스트용)."""
+        with self._lock:
+            self._failures.clear()
 
 
 login_throttle = LoginThrottle()
@@ -112,25 +118,24 @@ def require_admin(
     # 채택하므로(compose의 FORWARDED_ALLOW_IPS) 여기 host는 위조할 수 없는 접속 IP다.
     client_ip = request.client.host if request.client else "unknown"
     # 잠긴 동안에는 비밀번호를 비교하지 않는다 — 맞는지 틀린지 알려주면 대입이 계속된다.
-    retry_after = login_throttle.retry_after(client_ip)
-    if retry_after is not None:
+    outcome = login_throttle.attempt(
+        client_ip,
+        lambda: secrets.compare_digest(
+            credentials.password.encode("utf-8"),
+            settings.admin_password.encode("utf-8"),
+        ),
+    )
+    if outcome is True:
+        return
+    if outcome is not False:
         logger.warning(
-            "관리자 인증 차단 — client=%s retry_after=%d", client_ip, retry_after
+            "관리자 인증 차단 — client=%s retry_after=%d", client_ip, outcome
         )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="인증 실패가 너무 많습니다. 잠시 후 다시 시도해 주세요.",
-            headers={"Retry-After": str(retry_after)},
+            headers={"Retry-After": str(outcome)},
         )
-
-    correct = secrets.compare_digest(
-        credentials.password.encode("utf-8"),
-        settings.admin_password.encode("utf-8"),
-    )
-    if correct:
-        login_throttle.reset(client_ip)
-        return
-    login_throttle.record_failure(client_ip)
     logger.warning("관리자 인증 실패 — client=%s", client_ip)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

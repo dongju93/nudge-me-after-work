@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session as DBSession
 from sqlmodel import SQLModel, create_engine
 
+from app import auth as auth_module
 from app.auth import LoginThrottle
 from app.config import Settings, get_settings
 from app.db import get_db_session
@@ -271,9 +272,30 @@ def test_lockout_expires_after_window():
     now = [1000.0]
     throttle = LoginThrottle(clock=lambda: now[0])
     for _ in range(10):
-        throttle.record_failure("1.2.3.4")
-    assert throttle.retry_after("1.2.3.4") is not None
-    assert throttle.retry_after("5.6.7.8") is None  # 다른 IP는 영향 없음
+        assert throttle.attempt("1.2.3.4", lambda: False) is False
+    assert throttle.attempt("1.2.3.4", lambda: True) == 15 * 60 + 1
+    assert throttle.attempt("5.6.7.8", lambda: True) is True  # 다른 IP는 영향 없음
 
     now[0] += 15 * 60
-    assert throttle.retry_after("1.2.3.4") is None
+    assert throttle.attempt("1.2.3.4", lambda: True) is True
+
+
+def test_locked_attempt_does_not_check_password():
+    """잠긴 동안에는 비밀번호 비교 자체를 하지 않는다."""
+    throttle = LoginThrottle(clock=lambda: 0.0)
+    for _ in range(10):
+        throttle.attempt("1.2.3.4", lambda: False)
+
+    def _must_not_run() -> bool:
+        raise AssertionError("잠긴 상태에서 비밀번호를 비교했다")
+
+    assert isinstance(throttle.attempt("1.2.3.4", _must_not_run), int)
+
+
+def test_tracked_clients_are_bounded(monkeypatch: pytest.MonkeyPatch):
+    """추적 IP 수가 상한을 넘으면 가장 오래 건드리지 않은 IP부터 버린다."""
+    monkeypatch.setattr(auth_module, "_MAX_TRACKED_CLIENTS", 3)
+    throttle = LoginThrottle(clock=lambda: 0.0)
+    for ip in ("a", "b", "c", "d"):
+        throttle.attempt(ip, lambda: False)
+    assert list(throttle._failures) == ["b", "c", "d"]
