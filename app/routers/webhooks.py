@@ -5,8 +5,12 @@ ntfy 서버가 알림 버튼 클릭 시 호출하는 단일 엔드포인트다. 
 트랜잭션 경계만 책임진다(스펙 F-05 §2, §3).
 
 인증 예외: 나머지 관리 화면(F-08)은 HTTP Basic으로 보호되지만, 이 엔드포인트는 ntfy
-서버가 호출하므로 Basic 자격증명을 실을 수 없다. 대신 버튼 URL에 심어둔 `token` 쿼리
-파라미터를 `settings.webhook_token`과 **상수 시간 비교**해 인증한다.
+앱이 호출하므로 관리자 자격증명을 실을 수 없다. 대신 버튼 정의에 심어둔 토큰을
+`settings.webhook_token`과 **상수 시간 비교**해 인증한다.
+
+토큰 위치: 새 알림은 `Authorization: Bearer <token>` 헤더로 보낸다(F-04). 쿼리스트링은
+nginx·uvicorn access log와 Logfire span에 그대로 남기 때문이다. 이 변경 이전에 발행돼
+아직 화면에 남아 있는 알림의 버튼은 `?token=`을 쓰므로, 헤더가 없을 때만 쿼리를 받는다.
 """
 
 import logging
@@ -14,6 +18,7 @@ import secrets
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session as DBSession
 
 from app.config import Settings, get_settings
@@ -34,25 +39,29 @@ from app.services.sessions import apply_action
 router = APIRouter(prefix="/webhooks")
 logger = logging.getLogger(__name__)
 
+# auto_error=False: 헤더가 없으면 None을 돌려받아, 구 알림의 `?token=`으로 넘어간다.
+_bearer = HTTPBearer(auto_error=False)
+
 
 @router.post("/ntfy/actions", name="ntfy_action")
 async def ntfy_action(
     session_id: int,
     action_id: int,
-    token: str,
     db: Annotated[DBSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
+    bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    token: str | None = None,
 ) -> dict[str, str]:
     """ntfy 버튼 클릭을 수신해 세션 상태를 전이한다(UC-05~08, UC-10).
 
-    쿼리 파라미터 `session_id`/`action_id`/`token`은 발행 시 Notifier가 버튼 URL에
-    심어둔 값이다(F-04 `_build_payload`). 반환은 정상 처리 시 200, 인증/조회 실패 시
+    `session_id`/`action_id` 쿼리와 Bearer 토큰(구 알림은 `token` 쿼리)은 발행 시
+    Notifier가 버튼 정의에 심어둔 값이다(F-04 `_build_payload`). 반환은 정상 처리 시 200, 인증/조회 실패 시
     4xx이며, 특히 **이미 종료된 세션의 재클릭은 200으로 무시**한다 — 200이 아니면 ntfy
     앱이 버튼 실패 에러를 표시하기 때문이다(UC-10).
     """
     # 1) 토큰 상수 시간 비교. 불일치 → 403. compare_digest는 early-return 타이밍으로
     #    토큰 길이/내용이 새는 것을 막는다. 양쪽을 UTF-8 바이트로 인코딩해 비교하는 것은,
-    #    `token`이 공격자 제어 쿼리 파라미터라 비-ASCII 값이 들어오면 str 비교가
+    #    토큰이 공격자 제어 값(헤더·쿼리)이라 비-ASCII 값이 들어오면 str 비교가
     #    `TypeError`(→처리되지 않은 500)를 내기 때문이다 — 바이트 비교로 조용히 403에
     #    떨어뜨린다(보안 리뷰 #4, CWE-754).
     logger.info(
@@ -60,8 +69,9 @@ async def ntfy_action(
         session_id,
         action_id,
     )
-    if not secrets.compare_digest(
-        token.encode("utf-8"), settings.webhook_token.encode("utf-8")
+    presented = bearer.credentials if bearer is not None else token
+    if presented is None or not secrets.compare_digest(
+        presented.encode("utf-8"), settings.webhook_token.encode("utf-8")
     ):
         logger.warning(
             "ntfy 액션 webhook 거부 — session_id=%d action_id=%d reason=invalid_token",

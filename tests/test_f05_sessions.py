@@ -300,6 +300,46 @@ async def test_webhook_bad_token_forbidden(engine, ids):
         assert session.status == SessionStatus.IN_PROGRESS
 
 
+async def test_webhook_accepts_bearer_token_header(engine, ids):
+    """새 알림의 버튼은 토큰을 쿼리가 아니라 Authorization 헤더로 보낸다."""
+    async with _client() as ac:
+        resp = await ac.post(
+            WEBHOOK_PATH,
+            params={
+                "session_id": ids["session_id"],
+                "action_id": ids["complete_id"],
+            },
+            headers={"Authorization": f"Bearer {TEST_TOKEN}"},
+        )
+    assert resp.status_code == 200
+    with DBSession(engine) as db:
+        session = _get_session(db, ids["session_id"])
+        assert session.status == SessionStatus.COMPLETED
+
+
+async def test_webhook_wrong_bearer_token_forbidden(engine, ids):
+    """헤더 토큰이 틀리면 쿼리에 맞는 토큰이 있어도 403이다(헤더 우선)."""
+    async with _client() as ac:
+        resp = await ac.post(
+            WEBHOOK_PATH,
+            params={
+                "session_id": ids["session_id"],
+                "action_id": ids["complete_id"],
+                "token": TEST_TOKEN,
+            },
+            headers={"Authorization": "Bearer wrong"},
+        )
+    assert resp.status_code == 403
+
+
+async def test_webhook_missing_token_forbidden(engine, ids):
+    """토큰이 헤더에도 쿼리에도 없으면 403이다."""
+    status, _ = await _post(
+        {"session_id": ids["session_id"], "action_id": ids["complete_id"]}
+    )
+    assert status == 403
+
+
 async def test_webhook_unknown_session_not_found(ids):
     """존재하지 않는 session_id → 404."""
     status, _ = await _post(
