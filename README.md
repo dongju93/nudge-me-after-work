@@ -176,14 +176,14 @@ docker compose logs -f        # 로그 추적(json-file, 10MB×3 로테이션)
 docker compose ps             # 헬스체크 포함 상태 확인
 ```
 
-Docker Hub에 올릴 때는 `latest`와 버전 태그(`pyproject.toml` 기준 `0.1.0`)를 함께 push합니다.
+Docker Hub에 올릴 때는 `latest`와 버전 태그(`pyproject.toml`의 `version`)를 함께 push합니다.
 compose는 `latest`만 참조하므로 버전 태그는 롤백·감사용입니다.
 
 ```bash
 docker login          # Docker Hub 사용자명 + Access Token (최초 1회)
 docker buildx build --push \
   -t tls2323/nudge-me-after-work:latest \
-  -t tls2323/nudge-me-after-work:0.1.0 .
+  -t tls2323/nudge-me-after-work:<버전> .
 ```
 
 ### 3. SBOM 생성
